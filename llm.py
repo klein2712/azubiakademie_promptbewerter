@@ -123,6 +123,44 @@ def chat_reply(messages: list[dict], persona: str | None) -> str:
     )
 
 
+def _stream_with_retry(model: str, contents, system_instruction: str | None):
+    """Generiert Text-Chunks mit Retry bei transienten Fehlern."""
+    config = None
+    if system_instruction:
+        config = types.GenerateContentConfig(system_instruction=system_instruction)
+    last_exc: Exception | None = None
+    for attempt in range(_TRANSIENT_RETRIES + 1):
+        try:
+            for chunk in _get_client().models.generate_content_stream(
+                model=model, contents=contents, config=config
+            ):
+                if chunk.text:
+                    yield chunk.text
+            return
+        except Exception as exc:
+            last_exc = exc
+            if _is_transient(exc) and attempt < _TRANSIENT_RETRIES:
+                time.sleep(_RETRY_BACKOFF_S * (attempt + 1))
+                continue
+            raise last_exc
+
+
+def chat_reply_stream(messages: list[dict], persona: str | None):
+    """Generator der Text-Chunks liefert; wechselt bei 429/5xx das Modell."""
+    contents = _to_contents(messages)
+    last_exc: Exception | None = None
+    for model in (CHAT_MODEL, EVAL_MODEL):
+        try:
+            yield from _stream_with_retry(model, contents, persona)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if _is_rate_limit(exc) or _is_transient(exc):
+                continue
+            raise
+    raise ServiceBusy() from last_exc
+
+
 def _extract_json(text: str) -> dict:
     """Extrahiert robust das erste JSON-Objekt aus der Modellantwort."""
     cleaned = text.strip()

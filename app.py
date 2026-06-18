@@ -4,10 +4,30 @@ Chat-first: Die lernende Person unterhält sich mit der KI und kann jeden eigene
 Prompt per Knopfdruck überprüfen lassen. Das Feedback (Bewertung) erscheint
 direkt unter dem jeweiligen Prompt.
 """
+import threading
+import time
+
 import streamlit as st
 
 import llm
 from llm import ServiceBusy
+
+LOADING_MESSAGES = [
+    "KI überlegt ...",
+    "KI denkt nach ...",
+    "KI durchsucht ihr Wissen ...",
+    "KI formuliert eine Antwort ...",
+    "KI fasst zusammen ...",
+    "KI bereitet die Antwort vor ...",
+    "KI trinkt einen Kaffee ...",
+    "KI fragt kurz einen Kollegen ...",
+    "KI schlägt im Wörterbuch nach ...",
+    "KI holt tief Luft ...",
+    "KI macht eine kurze Pause ...",
+    "KI zählt bis drei ...",
+    "KI sortiert ihre Gedanken ...",
+    "KI stellt eine gute Frage ...",
+]
 from prompts import (
     DEFAULT_SCENARIO,
     SCENARIOS,
@@ -49,17 +69,46 @@ def _transcript() -> str:
 
 
 def add_and_reply(text: str) -> None:
-    """Nutzer-Prompt anhängen, KI-Antwort erzeugen, neu rendern."""
+    """Nutzer-Prompt anhängen, KI-Antwort abrufen, Zustand speichern."""
     text = (text or "").strip()
     if not text:
         return
     st.session_state.messages.append({"role": "user", "content": text})
-    try:
-        with st.spinner("Die KI denkt nach ..."):
-            reply = llm.chat_reply(st.session_state.messages, _persona())
-    except ServiceBusy:
-        reply = SERVICE_BUSY_MSG
-    st.session_state.messages.append({"role": "assistant", "content": reply})
+
+    with st.chat_message("user"):
+        st.markdown(text)
+
+    # LLM-Aufruf im Hintergrund-Thread; Hauptthread zeigt wechselnde Nachrichten.
+    messages_snapshot = list(st.session_state.messages)
+    persona_snapshot = _persona()
+    result: list[str | None] = [None]
+    exc_holder: list[Exception | None] = [None]
+
+    def _call():
+        try:
+            result[0] = llm.chat_reply(messages_snapshot, persona_snapshot)
+        except Exception as e:
+            exc_holder[0] = e
+
+    thread = threading.Thread(target=_call, daemon=True)
+    thread.start()
+
+    placeholder = st.empty()
+    idx = 0
+    while thread.is_alive():
+        msg = LOADING_MESSAGES[idx % len(LOADING_MESSAGES)]
+        placeholder.markdown(f"*{msg}*")
+        idx += 1
+        time.sleep(3)
+    placeholder.empty()
+    thread.join()
+
+    if exc_holder[0] is not None:
+        full_reply = SERVICE_BUSY_MSG if isinstance(exc_holder[0], ServiceBusy) else str(exc_holder[0])
+    else:
+        full_reply = result[0] or ""
+
+    st.session_state.messages.append({"role": "assistant", "content": full_reply})
     st.rerun()
 
 
@@ -89,20 +138,14 @@ def render_bewertung(index: int, bewertung: dict) -> None:
         st.markdown("**Bewertung deines Prompts**")
 
         st.markdown("**Stärken**")
-        staerken = bewertung.get("staerken") or []
-        if staerken:
-            for s in staerken:
-                st.markdown(f"- {s}")
-        else:
-            st.markdown("- -")
+        for s in (bewertung.get("staerken") or []):
+            st.markdown(f"- {s}")
 
         st.markdown("**Verbesserungsmöglichkeiten**")
         verbesserungen = bewertung.get("verbesserungen") or []
         if verbesserungen:
             for v in verbesserungen:
-                technik = v.get("technik", "")
-                hinweis = v.get("hinweis", "")
-                st.markdown(f"- **{technik}** - {hinweis}")
+                st.markdown(f"- **{v.get('technik', '')}** - {v.get('hinweis', '')}")
         else:
             st.markdown("- Hier ist alles gut - keine Verbesserung nötig.")
 
@@ -152,7 +195,7 @@ with st.sidebar:
 # --- Hauptbereich ----------------------------------------------------------
 st.title("Prompt-Bewerter")
 st.caption(
-    "Unterhalte dich mit der KI. Klicke unter einer deiner Nachrichten auf "
+    "Unterhalte dich mit der KI. Klicke unter einer Antwort auf "
     "**Überprüfe Prompt**, um Feedback zu deinem Prompt zu bekommen."
 )
 
@@ -164,17 +207,39 @@ if scenario_data.get("rolle_gesetzt") and not st.session_state.messages:
         + scenario_data["willkommen"]
     )
 
-for i, msg in enumerate(st.session_state.messages):
-    if msg["role"] == "user":
-        with st.chat_message("user"):
-            st.markdown(msg["content"])
-        if st.button("Überprüfe Prompt", key=f"eval_{i}"):
-            st.session_state.bewertungen[i] = run_evaluation(i)
-        if i in st.session_state.bewertungen:
-            render_bewertung(i, st.session_state.bewertungen[i])
+# Nachrichten paarweise rendern: User -> KI-Antwort (einklappbar) -> Button -> Bewertung
+messages = st.session_state.messages
+i = 0
+while i < len(messages):
+    if messages[i]["role"] != "user":
+        i += 1
+        continue
+
+    user_idx = i
+
+    with st.chat_message("user"):
+        st.markdown(messages[i]["content"])
+
+    has_reply = (
+        i + 1 < len(messages) and messages[i + 1]["role"] == "assistant"
+    )
+
+    if has_reply:
+        assistant_text = messages[i + 1]["content"]
+        # Neueste Antwort aufgeklappt, ältere zugeklappt
+        is_latest = (i + 1 == len(messages) - 1)
+        with st.expander("Antwort der KI", expanded=is_latest):
+            st.markdown(assistant_text)
+        i += 2
     else:
-        with st.chat_message("assistant"):
-            st.markdown(msg["content"])
+        i += 1
+
+    # "Überprüfe Prompt" erscheint nur, wenn die KI bereits geantwortet hat
+    if has_reply:
+        if st.button("Überprüfe Prompt", key=f"eval_{user_idx}"):
+            st.session_state.bewertungen[user_idx] = run_evaluation(user_idx)
+        if user_idx in st.session_state.bewertungen:
+            render_bewertung(user_idx, st.session_state.bewertungen[user_idx])
 
 
 # --- Übernommenen Prompt bearbeiten & senden -------------------------------

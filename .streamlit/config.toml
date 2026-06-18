@@ -1,0 +1,7 @@
+# Markenfarben der Akademie: Schwarz / Grün / Blau / Weiß
+[theme]
+primaryColor = "#99CC33"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F6EA"
+textColor = "#000000"
+font = "sans serif"
