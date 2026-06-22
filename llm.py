@@ -1,8 +1,12 @@
-"""Gemini/Gemma-API-Schicht: Client, Chat-Antwort, Bewertung.
+"""LLM-Schicht: Self-hosted → Gemini/Gemma-Fallback.
 
-Enthält die 429-Fallback-Logik: Wird ein Modell rate-limitiert, wird automatisch
-auf das jeweils andere Gemma-Modell umgeschaltet. Erst wenn beide nicht
-verfügbar sind, wird eine RateLimitExceeded-Ausnahme ausgelöst.
+Routing-Reihenfolge:
+  1. devstral_chat        (self-hosted)
+  2. minimax-m2.7_chat    (self-hosted)
+  3. gemma-4-26b-a4b-it   (Google AI Studio, kleiner)
+  4. gemma-4-31b-it       (Google AI Studio, größer)
+
+Erst wenn alle Stufen scheitern, wird ServiceBusy ausgelöst.
 """
 from __future__ import annotations
 
@@ -11,9 +15,43 @@ import os
 import re
 import time
 
+import requests as _requests
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+load_dotenv()
+
+# --- Self-hosted endpoint ---------------------------------------------------
+_HOSTED_API_KEY = "any-key-is-fine-since-unprotected"
+_HOSTED_PRIMARY = "devstral_chat"
+_HOSTED_FALLBACK = "minimax-m2.7_chat"
+_HOSTED_TIMEOUT = 60.0
+
+
+def _get_hosted_url() -> str:
+    """Liest LLM_URL aus st.secrets (Cloud) oder .env (lokal).
+
+    Der Endpunkt muss inkl. API-Version enden (z. B. ``.../hostedmodels/v1``);
+    ein abschließender Schrägstrich wird entfernt, damit ``/chat/completions``
+    nicht zu einem doppelten Slash führt.
+    """
+    url: str | None = None
+    try:
+        import streamlit as st
+        if "LLM_URL" in st.secrets:
+            url = st.secrets["LLM_URL"]
+    except Exception:
+        pass
+    if not url:
+        url = os.getenv("LLM_URL")
+    if url:
+        return url.rstrip("/")
+    raise RuntimeError(
+        "LLM_URL nicht konfiguriert – in .streamlit/secrets.toml oder .env setzen."
+    )
+
+# --- Google AI Studio models ------------------------------------------------
 # Chat = 31b (schnell, gut für allgemeine Texte); Bewertung = 26b.
 CHAT_MODEL = "models/gemma-4-31b-it"
 EVAL_MODEL = "models/gemma-4-26b-a4b-it"
@@ -25,7 +63,45 @@ _RETRY_BACKOFF_S = 1.5
 
 
 class ServiceBusy(Exception):
-    """Beide Modelle sind aktuell nicht verfügbar (Rate-Limit oder Überlastung)."""
+    """Alle Modellstufen sind aktuell nicht verfügbar."""
+
+
+# --- Self-hosted helper -----------------------------------------------------
+
+def _call_hosted(model: str, messages: list[dict], system_instruction: str | None = None) -> str:
+    """Ruft ein Modell auf dem self-hosted Endpoint auf. Wirft bei Fehler."""
+    api_messages: list[dict] = []
+    if system_instruction:
+        api_messages.append({"role": "system", "content": system_instruction})
+    api_messages.extend(messages)
+
+    payload = {
+        "model": model,
+        "messages": api_messages,
+        "temperature": 0.0,
+        "max_tokens": 2048,
+    }
+    headers = {
+        "Authorization": f"Bearer {_HOSTED_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    r = _requests.post(
+        f"{_get_hosted_url()}/chat/completions",
+        json=payload,
+        headers=headers,
+        timeout=_HOSTED_TIMEOUT,
+    )
+    r.raise_for_status()
+    message = r.json()["choices"][0]["message"]
+    content = message.get("content")
+    if content is not None:
+        return content.strip()
+    reasoning = message.get("reasoning_content") or message.get(
+        "provider_specific_fields", {}
+    ).get("reasoning_content")
+    if reasoning:
+        return str(reasoning).strip()
+    raise ValueError(f"Leere Antwort vom Modell {model}")
 
 
 def _read_api_key() -> str:
@@ -107,6 +183,15 @@ def _generate_with_fallback(primary: str, fallback: str, contents, system_instru
     raise ServiceBusy() from last_exc
 
 
+def _hosted_try_order(preferred: str) -> list[str]:
+    """Reihenfolge der self-hosted Modelle basierend auf Nutzerwahl."""
+    if preferred == "minimax-m2.7_chat":
+        return [_HOSTED_FALLBACK, _HOSTED_PRIMARY]
+    if preferred == "gemma":
+        return []
+    return [_HOSTED_PRIMARY, _HOSTED_FALLBACK]  # "auto" oder "devstral_chat"
+
+
 def _to_contents(messages: list[dict]) -> list[dict]:
     """Wandelt UI-Verlauf (role: user/assistant) in das API-Format um."""
     role_map = {"user": "user", "assistant": "model"}
@@ -116,10 +201,15 @@ def _to_contents(messages: list[dict]) -> list[dict]:
     ]
 
 
-def chat_reply(messages: list[dict], persona: str | None) -> str:
-    """Erzeugt die nächste Chat-Antwort für den gesamten Verlauf."""
+def chat_reply(messages: list[dict], persona: str | None, preferred_model: str = "auto") -> str:
+    """Erzeugt die nächste Chat-Antwort; versucht zuerst self-hosted, dann Gemini."""
+    for model in _hosted_try_order(preferred_model):
+        try:
+            return _call_hosted(model, messages, persona)
+        except Exception:
+            continue
     return _generate_with_fallback(
-        CHAT_MODEL, EVAL_MODEL, _to_contents(messages), system_instruction=persona
+        EVAL_MODEL, CHAT_MODEL, _to_contents(messages), system_instruction=persona
     )
 
 
@@ -145,11 +235,17 @@ def _stream_with_retry(model: str, contents, system_instruction: str | None):
             raise last_exc
 
 
-def chat_reply_stream(messages: list[dict], persona: str | None):
-    """Generator der Text-Chunks liefert; wechselt bei 429/5xx das Modell."""
+def chat_reply_stream(messages: list[dict], persona: str | None, preferred_model: str = "auto"):
+    """Generator der Text-Chunks liefert; versucht zuerst self-hosted, dann Gemini."""
+    for model in _hosted_try_order(preferred_model):
+        try:
+            yield _call_hosted(model, messages, persona)
+            return
+        except Exception:
+            continue
     contents = _to_contents(messages)
     last_exc: Exception | None = None
-    for model in (CHAT_MODEL, EVAL_MODEL):
+    for model in (EVAL_MODEL, CHAT_MODEL):
         try:
             yield from _stream_with_retry(model, contents, persona)
             return
@@ -176,15 +272,24 @@ def _extract_json(text: str) -> dict:
         raise
 
 
-def evaluate_prompt(request_text: str, evaluator_instruction: str) -> dict:
+def evaluate_prompt(request_text: str, evaluator_instruction: str, preferred_model: str = "auto") -> dict:
     """Fordert eine Bewertung an und liefert das geparste Ergebnis.
 
     Rückgabe: dict mit Schlüsseln staerken, verbesserungen, verbesserter_prompt.
     Bei nicht-parsebarer Antwort: {"_raw": <text>} als Fallback.
     """
-    raw = _generate_with_fallback(
-        EVAL_MODEL, CHAT_MODEL, request_text, system_instruction=evaluator_instruction
-    )
+    eval_messages = [{"role": "user", "content": request_text}]
+    raw: str | None = None
+    for model in _hosted_try_order(preferred_model):
+        try:
+            raw = _call_hosted(model, eval_messages, evaluator_instruction)
+            break
+        except Exception:
+            continue
+    if raw is None:
+        raw = _generate_with_fallback(
+            EVAL_MODEL, CHAT_MODEL, request_text, system_instruction=evaluator_instruction
+        )
     try:
         data = _extract_json(raw)
     except (json.JSONDecodeError, ValueError):

@@ -50,6 +50,7 @@ def _init_state() -> None:
     st.session_state.setdefault("messages", [])         # [{role, content}]
     st.session_state.setdefault("bewertungen", {})      # {msg_index: dict}
     st.session_state.setdefault("staged_prompt", None)  # str | None
+    st.session_state.setdefault("preferred_model", "auto")
 
 
 _init_state()
@@ -84,9 +85,11 @@ def add_and_reply(text: str) -> None:
     result: list[str | None] = [None]
     exc_holder: list[Exception | None] = [None]
 
+    preferred_model = st.session_state.get("preferred_model", "auto")
+
     def _call():
         try:
-            result[0] = llm.chat_reply(messages_snapshot, persona_snapshot)
+            result[0] = llm.chat_reply(messages_snapshot, persona_snapshot, preferred_model)
         except Exception as e:
             exc_holder[0] = e
 
@@ -118,9 +121,10 @@ def run_evaluation(index: int) -> dict:
         st.session_state.scenario, _transcript(), prompt
     )
     instruction = get_evaluator_instruction(st.session_state.scenario)
+    preferred_model = st.session_state.get("preferred_model", "auto")
     try:
         with st.spinner("Dein Prompt wird überprüft ..."):
-            return llm.evaluate_prompt(request, instruction)
+            return llm.evaluate_prompt(request, instruction, preferred_model)
     except ServiceBusy:
         return {"_error": SERVICE_BUSY_MSG}
 
@@ -261,5 +265,40 @@ if st.session_state.staged_prompt is not None:
 
 
 # --- Eingabe ---------------------------------------------------------------
-if prompt := st.chat_input("Schreibe deine Nachricht ..."):
+_MODEL_LABELS = ["Auto", "devstral", "minimax", "Gemma (Google)"]
+_MODEL_VALUES = ["auto", "devstral_chat", "minimax-m2.7_chat", "gemma"]
+
+st.markdown(
+    """<style>
+    div[data-testid="stSelectbox"] > div > div {
+        min-height: 56px !important;
+        display: flex;
+        align-items: center;
+    }
+    </style>""",
+    unsafe_allow_html=True,
+)
+
+
+def _on_model_change() -> None:
+    st.session_state.preferred_model = _MODEL_VALUES[
+        _MODEL_LABELS.index(st.session_state._model_selector)
+    ]
+
+
+_col_model, _col_chat = st.columns([1, 4])
+with _col_model:
+    st.selectbox(
+        "Modell",
+        _MODEL_LABELS,
+        index=_MODEL_VALUES.index(st.session_state.preferred_model),
+        key="_model_selector",
+        on_change=_on_model_change,
+        label_visibility="collapsed",
+    )
+
+with _col_chat:
+    prompt = st.chat_input("Schreibe deine Nachricht ...")
+
+if prompt:
     add_and_reply(prompt)
